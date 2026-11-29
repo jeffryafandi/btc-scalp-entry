@@ -2,12 +2,16 @@
 // Deploy nearly all cash on the first tradeable batch (buy-and-hold edge on the
 // hot window), then churn min-notional sell/buy pairs so the race window sees
 // at least 20 fills without giving up most of the long exposure.
+// Fully deterministic: no clock, environment or Math.random is used anywhere.
 import { BPS, runBars, type BuyInput, type SellInput, type BarsState, type Batch } from './vendor/makefun-bars.ts';
 
+/** Maximum allowed slippage on every order (10_000 bps = no slippage limit). */
 const MAX_SLIPPAGE_BPS = 10_000;
+/** Stop churning once this many fills have been seen in batch.fills. */
 const TARGET_TRADES = 20;
 /** Bars between churn sells. ~12 pairs fit in 1,440 hot-window bars. */
 const CHURN_EVERY = 110;
+/** Stop churning after this many sell/buy pairs. */
 const MAX_PAIRS = 12;
 
 let deployed = false;
@@ -16,6 +20,7 @@ let sinceChurn = 0;
 let pendingBuyback = false;
 let churnPairs = 0;
 
+/** Count the fills (status "filled") reported in this batch. */
 function countFilled(batch: Batch): void {
   for (const f of batch.fills ?? []) {
     if (f.status === 'filled') filled += 1;
@@ -52,6 +57,7 @@ await runBars({
 
     const min = BigInt(fees.min_notional_quote_units);
 
+    // First tradeable batch: buy min(cash, max_weight * equity).
     if (!deployed) {
       const even = state.cash;
       const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
@@ -62,6 +68,7 @@ await runBars({
       return [{ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
     }
 
+    // Batch after a churn sell: buy back a min-notional slice.
     if (pendingBuyback) {
       pendingBuyback = false;
       let slice = min;
@@ -73,6 +80,7 @@ await runBars({
       }
     }
 
+    // Churn: every CHURN_EVERY bars, sell a min-notional qty (never the whole position).
     sinceChurn += 1;
     if (filled >= TARGET_TRADES || churnPairs >= MAX_PAIRS) return [];
     if (sinceChurn < CHURN_EVERY) return [];
