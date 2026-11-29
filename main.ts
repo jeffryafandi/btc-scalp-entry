@@ -1,19 +1,20 @@
-// Long-biased scalp for btc-race-4h: deploy like buy-and-hold, then churn min-notional
-// sell/buy pairs so the race sees ≥20 fills while staying mostly long on the hot window.
+// btc-race-4h-20261129-1500 entry: long-biased CBBTC scalp on 1-minute bars.
+// Deploy nearly all cash on the first tradeable batch (buy-and-hold edge on the
+// hot window), then churn min-notional sell/buy pairs so the race window sees
+// at least 20 fills without giving up most of the long exposure.
 import { BPS, runBars, type BuyInput, type SellInput, type BarsState, type Batch } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 10_000;
 const TARGET_TRADES = 20;
-/** Space churn pairs across the 1440-bar hot window. */
-const CHURN_EVERY = 120;
+/** Bars between churn sells. ~12 pairs fit in 1,440 hot-window bars. */
+const CHURN_EVERY = 110;
+const MAX_PAIRS = 12;
 
 let deployed = false;
 let filled = 0;
 let sinceChurn = 0;
-/** After a churn sell fills, buy the min notional back on the next tradeable batch. */
 let pendingBuyback = false;
 let churnPairs = 0;
-const MAX_PAIRS = 12;
 
 function countFilled(batch: Batch): void {
   for (const f of batch.fills ?? []) {
@@ -21,6 +22,7 @@ function countFilled(batch: Batch): void {
   }
 }
 
+/** Smallest qty whose mark value meets min notional, without emptying the book. */
 function minSellQty(state: BarsState, symbol: string): bigint | null {
   const held = state.positions.get(symbol);
   const price = state.close(symbol);
@@ -32,10 +34,10 @@ function minSellQty(state: BarsState, symbol: string): bigint | null {
   const numer = min * 10n ** BigInt(meta.qty_scale + meta.price_scale);
   let qty = (numer + denom - 1n) / denom;
   if (qty <= 0n) return null;
-  if (qty >= held.qty) return held.qty;
-  // bump if truncation left value under min
+  if (qty >= held.qty) return null;
   while (qty < held.qty && state.value(symbol, qty) < min) qty += 1n;
-  if (state.value(symbol, qty) < min && qty < held.qty) return null;
+  if (qty >= held.qty) return null;
+  if (state.value(symbol, qty) < min) return null;
   return qty;
 }
 
@@ -49,31 +51,25 @@ await runBars({
     if (symbol === undefined || state.close(symbol) === null) return [];
 
     const min = BigInt(fees.min_notional_quote_units);
-    const orders: (BuyInput | SellInput)[] = [];
 
     if (!deployed) {
       const even = state.cash;
       const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
       const slice = even < byWeight ? even : byWeight;
-      if (slice >= min) {
-        deployed = true;
-        sinceChurn = 0;
-        return [{ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-      }
-      return [];
+      if (slice < min) return [];
+      deployed = true;
+      sinceChurn = 0;
+      return [{ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
     }
 
     if (pendingBuyback) {
       pendingBuyback = false;
-      if (state.cash >= min && state.positions.size <= caps.max_open_positions) {
-        let slice = min;
-        const room = state.weightRoom(symbol);
-        if (room < slice) slice = room;
-        if (state.cash < slice) slice = state.cash;
-        if (slice >= min) {
-          orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          return orders;
-        }
+      let slice = min;
+      const room = state.weightRoom(symbol);
+      if (room < slice) slice = room;
+      if (state.cash < slice) slice = state.cash;
+      if (slice >= min) {
+        return [{ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
       }
     }
 
@@ -84,14 +80,10 @@ await runBars({
 
     const qty = minSellQty(state, symbol);
     if (qty === null || qty <= 0n) return [];
-    // never sell the whole book on churn; leave at least one min slice of exposure when possible
-    const held = state.positions.get(symbol)!;
-    if (qty >= held.qty) return [];
 
     sinceChurn = 0;
     churnPairs += 1;
     pendingBuyback = true;
-    orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    return orders;
+    return [{ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
   },
 });
